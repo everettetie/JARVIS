@@ -7,6 +7,8 @@ import MWDATCamera
 
 @MainActor @Observable
 final class GlassesModel {
+    static let shared = GlassesModel()
+
     private(set) var status = "Ready"
     private(set) var cameraStatus: String?
     private(set) var frame: UIImage?
@@ -20,6 +22,7 @@ final class GlassesModel {
     private(set) var deviceCount = 0
     private(set) var eligible = false
     private(set) var cameraPermission = "Not checked"
+    private(set) var capturingSnapshot = false
 
     var connected: Bool { sessionState == .started }
     var registered: Bool { registrationState == .registered }
@@ -35,7 +38,9 @@ final class GlassesModel {
     private var previewTimeout: Task<Void, Never>?
     private var previewID: UUID?
     private var lastFrameTime: ContinuousClock.Instant?
+    private var lastFrameCapturedAt: Date?
     private var streamHasStarted = false
+    private var stopAfterSnapshot = false
 
     init() {
         do {
@@ -182,6 +187,7 @@ final class GlassesModel {
             case .paused:
                 frame = nil
                 lastFrameTime = nil
+                lastFrameCapturedAt = nil
                 status = "Glasses session paused."
             case .idle, .starting, .stopping, .stopped:
                 break
@@ -295,6 +301,7 @@ final class GlassesModel {
                     if self.frame == nil { self.cameraStatus = "Glasses camera live." }
                     self.frame = image
                     self.lastFrameTime = ContinuousClock().now
+                    self.lastFrameCapturedAt = .now
                     self.previewTimeout?.cancel()
                 }
             },
@@ -339,10 +346,12 @@ final class GlassesModel {
         case .paused:
             frame = nil
             lastFrameTime = nil
+            lastFrameCapturedAt = nil
             cameraStatus = "Glasses camera paused."
         case .stopping:
             frame = nil
             lastFrameTime = nil
+            lastFrameCapturedAt = nil
         case .stopped:
             if streamHasStarted {
                 endPreview(message: "Glasses camera stopped. Start preview to try again.")
@@ -354,6 +363,128 @@ final class GlassesModel {
         guard connected, let lastFrameTime,
               lastFrameTime.duration(to: ContinuousClock().now) <= .seconds(2) else { return nil }
         return frame
+    }
+
+    /// Captures a new frame while JARVIS is in the foreground. This does not use the microphone.
+    /// A connection or preview started only for this capture is stopped before the method returns.
+    func captureSnapshot(timeout: Duration = .seconds(40)) async throws -> JarvisSnapshot {
+        guard !capturingSnapshot, !busy else { throw SnapshotCaptureError.busy }
+        guard configured else { throw SnapshotCaptureError.connection(status) }
+        guard timeout >= .seconds(1), timeout <= .seconds(60) else {
+            throw SnapshotCaptureError.timeout("Choose a capture timeout between 1 and 60 seconds.")
+        }
+
+        capturingSnapshot = true
+        stopAfterSnapshot = false
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        let foregroundDeadline = min(deadline, clock.now.advanced(by: .seconds(5)))
+        var startedConnection = false
+        var startedPreview = false
+        var previewStartTask: Task<Void, Never>?
+        var previewAttemptFinished = false
+        var savedSnapshot = false
+        defer {
+            previewStartTask?.cancel()
+            if startedConnection || stopAfterSnapshot {
+                stop(message: savedSnapshot ? "Snapshot saved. Glasses disconnected." : "Snapshot capture stopped.")
+            } else if startedPreview {
+                stopPreview()
+            }
+            stopAfterSnapshot = false
+            capturingSnapshot = false
+        }
+
+        // App Intents may execute during the transition into the foreground.
+        while UIApplication.shared.applicationState != .active {
+            try Task.checkCancellation()
+            guard clock.now < foregroundDeadline else { throw SnapshotCaptureError.foregroundRequired }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let requestedAt = clock.now
+        registrationState = Wearables.shared.registrationState
+        guard registered else { throw SnapshotCaptureError.registrationRequired }
+
+        if !connected {
+            if sessionState == .paused {
+                resume()
+            } else if session == nil, !connecting {
+                startedConnection = true
+                connect()
+            }
+            while !connected {
+                try checkCaptureCanContinue(until: deadline, waitingFor: "the glasses connection")
+                if !connecting, session == nil || sessionState == .stopped {
+                    throw SnapshotCaptureError.connection(status)
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        if !previewing {
+            startedPreview = true
+            // Keep permission requests cancellable without making capture wait indefinitely.
+            // requestCameraAccess checks cancellation before starting the camera.
+            previewStartTask = Task { @MainActor in
+                await self.startPreview()
+                previewAttemptFinished = true
+            }
+        }
+
+        while true {
+            try checkCaptureCanContinue(until: deadline, waitingFor: "a fresh camera frame")
+            guard connected else { throw SnapshotCaptureError.connection(status) }
+            if let frameTime = lastFrameTime, frameTime >= requestedAt,
+               let image = latestCameraFrame() {
+                let snapshot = try JarvisSnapshotStore.save(image, capturedAt: lastFrameCapturedAt ?? .now)
+                savedSnapshot = true
+                return snapshot
+            }
+            if !previewing, previewAttemptFinished || !startedPreview {
+                throw SnapshotCaptureError.camera(cameraStatus ?? "The glasses camera stopped before a fresh frame arrived.")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    private func checkCaptureCanContinue(until deadline: ContinuousClock.Instant, waitingFor stage: String) throws {
+        try Task.checkCancellation()
+        guard UIApplication.shared.applicationState != .background else {
+            throw SnapshotCaptureError.foregroundRequired
+        }
+        guard ContinuousClock().now < deadline else {
+            throw SnapshotCaptureError.timeout(
+                "Timed out waiting for \(stage). Check the glasses connection in Meta AI, Local Network access, and any glasses Wi-Fi join prompt."
+            )
+        }
+    }
+
+    private enum SnapshotCaptureError: LocalizedError {
+        case busy, foregroundRequired, registrationRequired
+        case connection(String), camera(String), timeout(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .busy:
+                return "JARVIS is already preparing the glasses. Wait for that operation to finish before capturing a snapshot."
+            case .foregroundRequired:
+                return "Keep JARVIS open to capture a snapshot. If Meta AI asks for camera permission, finish that step, return to JARVIS, then capture again."
+            case .registrationRequired:
+                return "Open the Glasses tab and register JARVIS with Meta AI before capturing a snapshot."
+            case .connection(let detail), .camera(let detail), .timeout(let detail):
+                return detail
+            }
+        }
+    }
+
+    /// A foreground capture started by Home or Shortcuts can finish when this tab disappears.
+    /// Its cleanup then ends the old preview instead of leaving the camera running off screen.
+    func stopForViewDeparture() {
+        if capturingSnapshot {
+            stopAfterSnapshot = true
+        } else {
+            stop()
+        }
     }
 
     func stopPreview() {
@@ -376,6 +507,7 @@ final class GlassesModel {
         streamHasStarted = false
         frame = nil
         lastFrameTime = nil
+        lastFrameCapturedAt = nil
         previewing = false
         cameraStatus = message
     }
@@ -400,6 +532,9 @@ struct GlassesView: View {
     var onAttachToConversation: ((UIImage) -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
     @State private var attachmentError: String?
+    @State private var snapshotError: String?
+    @State private var sharedSnapshot: JarvisSnapshot?
+    @State private var snapshotTask: Task<Void, Never>?
 
     init(model: GlassesModel, onAttachToConversation: ((UIImage) -> Void)? = nil) {
         self.model = model
@@ -425,19 +560,40 @@ struct GlassesView: View {
                             .overlay { Label("No live camera feed", systemImage: "camera").foregroundStyle(.white) }
                     }
                     Button("1. Register with Meta AI") { Task { await model.register() } }
-                        .disabled(!model.configured || model.registered)
+                        .disabled(!model.configured || model.registered || model.capturingSnapshot)
                     Button("Request camera access in Meta AI") { Task { await model.authorizeCamera() } }
-                        .disabled(!model.registered || model.busy || model.connecting || model.previewing)
+                        .disabled(!model.registered || model.busy || model.connecting || model.previewing || model.capturingSnapshot)
                     Button(model.connecting ? "2. Connecting…" : "2. Connect glasses") { model.connect() }
-                        .disabled(!model.registered || model.busy || model.connecting || model.sessionState != nil)
+                        .disabled(!model.registered || model.busy || model.connecting || model.sessionState != nil || model.capturingSnapshot)
                     if model.sessionState == .paused {
                         Button("Resume glasses session") { model.resume() }
+                            .disabled(model.capturingSnapshot)
                     }
                     if model.canUpdateGlassesApp {
                         Button("Update glasses in Meta AI") { Task { await model.updateGlassesApp() } }
+                            .disabled(model.capturingSnapshot)
                     }
                     Button("3. Allow camera and start preview") { Task { await model.startPreview() } }
-                        .disabled(!model.connected || model.busy || model.previewing)
+                        .disabled(!model.connected || model.busy || model.previewing || model.capturingSnapshot)
+                    Button(model.capturingSnapshot ? "Capturing snapshot…" : "Share snapshot", systemImage: "square.and.arrow.up") {
+                        snapshotError = nil
+                        snapshotTask = Task { @MainActor in
+                            defer { snapshotTask = nil }
+                            do {
+                                sharedSnapshot = try await model.captureSnapshot()
+                            } catch is CancellationError {
+                                // Leaving this screen cancels an unfinished explicit capture.
+                            } catch {
+                                snapshotError = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(!model.configured || !model.registered || model.capturingSnapshot || model.busy)
+                    if let snapshotError {
+                        Text(snapshotError).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Capture a photo, then choose ChatGPT in the share sheet. You review where it goes.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if let onAttachToConversation {
                         Button("Attach frame to conversation") {
                             guard let frame = model.latestCameraFrame() else {
@@ -447,7 +603,7 @@ struct GlassesView: View {
                             attachmentError = nil
                             onAttachToConversation(frame)
                         }
-                        .disabled(!model.connected || model.frame == nil)
+                        .disabled(!model.connected || model.frame == nil || model.capturingSnapshot)
                         if let attachmentError, model.frame != nil {
                             Text(attachmentError).font(.caption).foregroundStyle(.secondary)
                         }
@@ -456,20 +612,26 @@ struct GlassesView: View {
                     Button(model.connecting ? "Cancel connection" : "Disconnect", role: .destructive) { model.stop() }
                         .disabled(!model.connecting && model.sessionState == nil)
                     Button("Reset Meta registration", role: .destructive) { Task { await model.unregister() } }
-                        .disabled(!model.configured)
-                    Text("Live preview stays on this iPhone.").font(.footnote).foregroundStyle(.secondary)
+                        .disabled(!model.configured || model.capturingSnapshot)
+                    Text("The live preview stops when you leave this screen or lock your iPhone. Only photos you capture are saved on this iPhone; nothing is uploaded until you share it.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderedProminent)
                 .padding()
             }
             .navigationTitle("JARVIS Vision")
+            .sheet(item: $sharedSnapshot) { snapshot in
+                JarvisSnapshotShareSheet(snapshot: snapshot, onComplete: { sharedSnapshot = nil })
+            }
         }
         .task { await model.observe() }
         .task { await model.observeDevices() }
         .task { await model.observeEligibility() }
         .onDisappear {
+            snapshotTask?.cancel()
+            snapshotTask = nil
             attachmentError = nil
-            model.stop()
+            model.stopForViewDeparture()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background && model.previewing { model.stop() }

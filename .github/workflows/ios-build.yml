@@ -1,0 +1,128 @@
+name: iOS build
+
+on:
+  push:
+    paths:
+      - 'JARVIS/**'
+      - 'Configuration/**'
+      - 'JARVIS.xcodeproj/**'
+      - '.github/workflows/ios-build.yml'
+  pull_request:
+    paths:
+      - 'JARVIS/**'
+      - 'Configuration/**'
+      - 'JARVIS.xcodeproj/**'
+      - '.github/workflows/ios-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    name: Unsigned simulator build
+    # Meta DAT 1.1.0 ships Swift 6.4 interfaces. macos-26's Xcode 26 cannot import them.
+    # https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+    runs-on: xcode-27
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select the latest installed stable Xcode
+        timeout-minutes: 2
+        run: |
+          python3 <<'PY'
+          import os
+          import plistlib
+          import re
+          from pathlib import Path
+
+          candidates = {}
+          for installed in Path('/Applications').glob('Xcode*.app'):
+              app = installed.resolve()
+              label = f'{installed.name} {app.name}'.lower()
+              if re.search(r'beta|preview|candidate|(?:^|[_ .-])rc(?:[_ .-]|[0-9]|$)', label):
+                  continue
+              info_path = app / 'Contents/Info.plist'
+              developer = app / 'Contents/Developer'
+              if not info_path.is_file() or not (developer / 'usr/bin/xcodebuild').is_file():
+                  continue
+              with info_path.open('rb') as source:
+                  version = plistlib.load(source).get('CFBundleShortVersionString', '')
+              if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', version):
+                  continue
+              candidates[str(developer)] = tuple(map(int, version.split('.')))
+
+          if not candidates:
+              raise SystemExit('No stable Xcode installation was found on this runner.')
+          developer, version = max(candidates.items(), key=lambda candidate: candidate[1])
+          with Path(os.environ['GITHUB_ENV']).open('a') as output:
+              output.write(f'DEVELOPER_DIR={developer}\n')
+          print(f"Selected Xcode {'.'.join(map(str, version))}: {developer}")
+          PY
+
+      - name: Verify compiler and simulator SDK
+        timeout-minutes: 2
+        run: |
+          xcodebuild -version
+          python3 <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          swift = subprocess.check_output(['xcrun', 'swift', '--version'], text=True)
+          print(swift.strip())
+          match = re.search(r'Swift version ([0-9]+)\.([0-9]+)', swift)
+          if not match or tuple(map(int, match.groups())) < (6, 4):
+              raise SystemExit('Meta DAT 1.1.0 requires Swift 6.4 or newer. Select Xcode 27 or newer.')
+
+          settings = Path('JARVIS.xcodeproj/project.pbxproj').read_text()
+          targets = re.findall(r'IPHONEOS_DEPLOYMENT_TARGET\s*=\s*([0-9.]+);', settings)
+          if not targets:
+              raise SystemExit('The project has no iOS deployment target to validate.')
+          required = max(tuple(map(int, target.split('.'))) for target in targets)
+          sdk = subprocess.check_output(
+              ['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'], text=True
+          ).strip()
+          if tuple(map(int, sdk.split('.'))) < required:
+              raise SystemExit(f'The iOS Simulator SDK {sdk} is older than deployment target {required}.')
+          print(f"iOS Simulator SDK {sdk}; deployment target {'.'.join(map(str, required))}")
+          PY
+
+      - name: Resolve pinned packages
+        timeout-minutes: 5
+        run: |
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project JARVIS.xcodeproj \
+            -scheme JARVIS \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/JARVISPackages" \
+            -onlyUsePackageVersionsFromResolvedFile
+
+      - name: Build for iOS Simulator without signing
+        timeout-minutes: 15
+        run: |
+          xcodebuild \
+            -project JARVIS.xcodeproj \
+            -scheme JARVIS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/JARVISDerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/JARVISPackages" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
