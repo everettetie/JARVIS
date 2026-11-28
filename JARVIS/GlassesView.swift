@@ -10,6 +10,9 @@ final class GlassesModel {
     var registration = "Unknown"
     var frame: UIImage?
     var connected = false
+    var connecting = false
+    private var connectionTimeout: Task<Void, Never>?
+    private var selector: AutoDeviceSelector?
     var previewing = false
     var busy = false
     var configured = false
@@ -38,22 +41,34 @@ final class GlassesModel {
         catch { status = error.localizedDescription }
     }
     func connect() {
-        guard configured, session == nil else { return }
+        guard configured else { status = "SDK not configured"; return }
+        if session != nil { stop() }
+        status = "Searching for glasses…"
+        connecting = true
         do {
-            let s = try Wearables.shared.createSession(deviceSelector: AutoDeviceSelector(wearables: Wearables.shared))
+            let selected = AutoDeviceSelector(wearables: Wearables.shared)
+            selector = selected
+            let s = try Wearables.shared.createSession(deviceSelector: selected)
             let states = s.stateStream()
             session = s
-            try s.start()
             status = "Connecting to glasses"
             sessionTask = Task { [weak self] in
                 for await state in states {
                     guard let self, !Task.isCancelled else { return }
                     self.connected = state == .started
                     self.status = "Session: " + String(describing: state)
-                    if state == .stopped { self.stop(); return }
+                    if self.connected { self.connecting = false; self.connectionTimeout?.cancel() }
+                    if state == .stopped && !self.connecting { self.stop(); return }
                 }
             }
-        } catch { session = nil; status = error.localizedDescription }
+            try s.start()
+            connectionTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(25))
+                guard !Task.isCancelled, let self, !self.connected else { return }
+                self.stop()
+                self.status = "No glasses session after 25 seconds. Check Meta AI connection and retry."
+            }
+        } catch { stop(); status = "Connection error: " + error.localizedDescription }
     }
     func startPreview() async {
         guard let session, connected, !busy, !previewing else { return }
@@ -95,11 +110,15 @@ final class GlassesModel {
         frame = nil
     }
     func stop() {
+        connectionTimeout?.cancel()
+        connectionTimeout = nil
+        connecting = false
         stopPreview()
         sessionTask?.cancel()
         sessionTask = nil
         session?.stop()
         session = nil
+        selector = nil
         connected = false
         status = "Disconnected"
     }
@@ -114,15 +133,16 @@ struct GlassesView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Label(model.status, systemImage: "waveform.path.ecg")
                     Text("Registration: " + model.registration).font(.caption)
+                    Text(model.connected ? "Device session connected" : "Device session not connected").font(.caption)
                     if let frame = model.frame {
-                        Image(uiImage: frame).resizable().scaledToFit()
+                        Image(uiImage: frame).resizable().scaledToFit().frame(maxHeight: 300)
                     } else {
                         RoundedRectangle(cornerRadius: 18).fill(.black)
-                            .aspectRatio(9/16, contentMode: .fit)
+                            .frame(height: 180)
                             .overlay { Label("No live camera feed", systemImage: "camera").foregroundStyle(.white) }
                     }
                     Button("1. Register with Meta AI") { Task { await model.register() } }.disabled(!model.configured)
-                    Button("2. Connect glasses") { model.connect() }.disabled(!model.configured || model.connected)
+                    Button(model.connecting ? "2. Connecting… (tap to retry)" : "2. Connect glasses") { model.connect() }.disabled(!model.configured || model.connected)
                     Button("3. Allow camera and start preview") { Task { await model.startPreview() } }.disabled(!model.connected || model.busy || model.previewing)
                     Button("Stop camera") { model.stopPreview() }.disabled(!model.previewing)
                     Button("Disconnect", role: .destructive) { model.stop() }
