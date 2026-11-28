@@ -169,9 +169,12 @@ final class PersonalMemoryStore {
     }
 
     private static func words(in value: String) -> [String] {
-        value.lowercased().split { !$0.isLetter && !$0.isNumber }
+        let parts: [Substring] = value.lowercased().split(whereSeparator: { (character: Character) in
+            !character.isLetter && !character.isNumber
+        })
+        return parts
             .filter { $0.count >= 3 && $0.count <= 40 }
-            .map(String.init)
+            .map { String($0) }
             .filter { !commonWords.contains($0) }
     }
 

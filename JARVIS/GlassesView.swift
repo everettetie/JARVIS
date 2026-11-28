@@ -142,7 +142,8 @@ final class GlassesModel {
                 newSession = try Wearables.shared.createSession(deviceSelector: selector)
             } catch DeviceSessionError.noEligibleDevice {
                 // The link can change between device selection and session creation.
-                try await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
                 newSession = try Wearables.shared.createSession(deviceSelector: selector)
             }
             session = newSession
@@ -288,9 +289,9 @@ final class GlassesModel {
         let stream = newCamera.stream
         cameraTokens = [
             stream.videoFramePublisher.listen { [weak self] value in
-                guard let image = value.makeUIImage() else { return }
+                guard let self, let image = value.makeUIImage() else { return }
                 Task { @MainActor in
-                    guard let self, self.previewID == id, self.connected else { return }
+                    guard self.previewID == id, self.connected else { return }
                     if self.frame == nil { self.cameraStatus = "Glasses camera live." }
                     self.frame = image
                     self.lastFrameTime = ContinuousClock().now
@@ -298,14 +299,16 @@ final class GlassesModel {
                 }
             },
             stream.statePublisher.listen { [weak self] state in
+                guard let self else { return }
                 Task { @MainActor in
-                    guard let self, self.previewID == id else { return }
+                    guard self.previewID == id else { return }
                     self.handleStreamState(state)
                 }
             },
             stream.errorPublisher.listen { [weak self] error in
+                guard let self else { return }
                 Task { @MainActor in
-                    guard let self, self.previewID == id else { return }
+                    guard self.previewID == id else { return }
                     let message: String
                     switch error {
                     case .deviceNotConnected:
