@@ -35,6 +35,17 @@ final class GlassesModel {
         do { try await Wearables.shared.startRegistration(); status = "Registration requested" }
         catch { status = error.localizedDescription }
     }
+    func unregister() async {
+        guard configured else { status = "SDK not configured"; return }
+        stop()
+        status = "Opening Meta AI to remove registration…"
+        do {
+            try await Wearables.shared.startUnregistration()
+            status = "Unregistration requested. Complete it in Meta AI, then register again."
+        } catch {
+            status = "Unregistration: " + error.localizedDescription
+        }
+    }
     func handle(_ url: URL) async {
         guard configured else { return }
         do { _ = try await Wearables.shared.handleUrl(url); status = "Meta callback received" }
@@ -146,6 +157,7 @@ struct GlassesView: View {
                     Button("3. Allow camera and start preview") { Task { await model.startPreview() } }.disabled(!model.connected || model.busy || model.previewing)
                     Button("Stop camera") { model.stopPreview() }.disabled(!model.previewing)
                     Button("Disconnect", role: .destructive) { model.stop() }
+                    Button("Reset Meta registration", role: .destructive) { Task { await model.unregister() } }.disabled(!model.configured)
                     Text("Live preview only. Frames are not saved or sent to AI.").font(.footnote).foregroundStyle(.secondary)
                 }.buttonStyle(.borderedProminent).padding()
             }.navigationTitle("JARVIS Vision")
