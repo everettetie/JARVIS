@@ -1,0 +1,4 @@
+.env
+.env.*
+jarvis-usage.json
+jarvis-usage.json.*.tmp

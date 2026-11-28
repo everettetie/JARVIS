@@ -9,4 +9,9 @@
 <key>NSBluetoothAlwaysUsageDescription</key><string>Connect to your Meta glasses when you request it.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Receive live camera frames from your glasses over Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_bonjour._tcp</string></array>
+<key>NSCameraUsageDescription</key><string>Take a photo when you choose to attach it to a JARVIS conversation.</string>
+<key>NSMicrophoneUsageDescription</key><string>Listen for a request when you start voice input or a live voice session.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Transcribe your request on this iPhone when you use voice input.</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Read your upcoming events when you ask JARVIS for your schedule.</string>
+<key>NSRemindersFullAccessUsageDescription</key><string>Save reminders you review and confirm.</string>
 </dict></plist>

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>JARVIS Live Voice</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; color: #f0f7ff; background: #0b1420; }
+    body { margin: 0; }
+    main { max-width: 34rem; margin: 0 auto; padding: 2rem 1.3rem; }
+    h1 { margin: 0; font-size: 1.9rem; letter-spacing: -.025em; }
+    p { color: #bed0e0; line-height: 1.5; }
+    .status { margin: 1.3rem 0; padding: .9rem; border: 1px solid #2f5063; border-radius: .7rem; }
+    .controls { display: flex; flex-wrap: wrap; gap: .65rem; }
+    button { min-height: 44px; padding: .55rem .9rem; border: 1px solid #6485a0; border-radius: .55rem; font: inherit; color: inherit; background: #18283a; }
+    button:focus-visible { outline: 3px solid #78edff; outline-offset: 3px; }
+    button:disabled { opacity: .42; }
+    #start { color: #061a22; border-color: #68deef; background: #68deef; }
+    #stop { border-color: #af777f; }
+    .footnote { font-size: .87rem; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Live Voice</h1>
+    <p>Start a conversation with JARVIS. During a call, microphone audio goes to OpenAI. Calls use your iPhone’s active audio route.</p>
+    <p id="status" class="status" role="status">Microphone off</p>
+    <div class="controls">
+      <button id="start" type="button">Start conversation</button>
+      <button id="mute" type="button" disabled>Mute microphone</button>
+      <button id="stop" type="button" disabled>End conversation</button>
+      <button id="play" type="button" hidden>Enable reply audio</button>
+    </div>
+    <p class="footnote">You can interrupt a reply by speaking. End the conversation to release the microphone.</p>
+    <audio id="reply" playsinline autoplay></audio>
+  </main>
+  <script>
+    'use strict';
+
+    const bridge = window.webkit?.messageHandlers?.jarvisRealtime;
+    const status = document.querySelector('#status');
+    const start = document.querySelector('#start');
+    const mute = document.querySelector('#mute');
+    const stop = document.querySelector('#stop');
+    const play = document.querySelector('#play');
+    const reply = document.querySelector('#reply');
+    let current = null;
+    let ending = false;
+
+    function controls() {
+      start.disabled = !bridge || current !== null || ending;
+      mute.disabled = !current?.connected;
+      stop.disabled = current === null;
+      const muted = Boolean(current?.muted);
+      mute.textContent = muted ? 'Unmute microphone' : 'Mute microphone';
+      mute.setAttribute('aria-pressed', String(muted));
+    }
+
+    async function end(session, message) {
+      if (current !== session || !session) return;
+      current = null;
+      clearTimeout(session.timer);
+      session.stream?.getTracks().forEach(track => track.stop());
+      session.peer?.close();
+      reply.pause();
+      reply.srcObject = null;
+      play.hidden = true;
+      status.textContent = message;
+      ending = session.requested;
+      controls();
+      if (ending) {
+        try {
+          await bridge.postMessage({action: 'stop'});
+        } catch {
+          status.textContent = message + ' The server will end the call automatically.';
+        } finally {
+          ending = false;
+          controls();
+        }
+      }
+    }
+
+    function readEvent(session, message) {
+      if (current !== session || typeof message.data !== 'string' || message.data.length > 32768) return;
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch {
+        return;
+      }
+      if (event?.type === 'error') {
+        end(session, 'The voice service reported a problem. Microphone off.');
+        return;
+      }
+      if (session.muted) return;
+      switch (event?.type) {
+        case 'input_audio_buffer.speech_started':
+          status.textContent = 'Microphone on · Hearing you';
+          break;
+        case 'input_audio_buffer.speech_stopped':
+          status.textContent = 'Microphone on · Preparing a reply';
+          break;
+        case 'output_audio_buffer.started':
+          status.textContent = 'Microphone on · JARVIS speaking';
+          break;
+        case 'output_audio_buffer.stopped':
+        case 'output_audio_buffer.cleared':
+          status.textContent = 'Microphone on · Listening';
+          break;
+      }
+    }
+
+    async function connect() {
+      if (!bridge || current || ending) return;
+      const session = {peer: null, stream: null, requested: false, muted: false, connected: false, timer: null};
+      current = session;
+      controls();
+      status.textContent = 'Requesting microphone access…';
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {echoCancellation: true, noiseSuppression: true},
+          video: false
+        });
+        if (current !== session) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        session.stream = stream;
+        status.textContent = 'Microphone on · Connecting…';
+        session.timer = setTimeout(() => end(session, 'Voice setup timed out. Microphone off.'), 35000);
+        const peer = new RTCPeerConnection();
+        session.peer = peer;
+        for (const track of stream.getAudioTracks()) {
+          peer.addTrack(track, stream);
+          track.addEventListener('ended', () => end(session, 'Microphone disconnected. Tap Start to try again.'));
+        }
+        peer.ontrack = event => {
+          if (current !== session || event.track.kind !== 'audio') return;
+          reply.srcObject = event.streams[0] ?? new MediaStream([event.track]);
+          reply.play().catch(() => {
+            if (current === session) play.hidden = false;
+          });
+        };
+        peer.onconnectionstatechange = () => {
+          if (current !== session) return;
+          switch (peer.connectionState) {
+            case 'connected':
+              session.connected = true;
+              status.textContent = session.muted ? 'Microphone muted' : 'Microphone on · Listening';
+              controls();
+              break;
+            case 'disconnected':
+              status.textContent = 'Voice connection interrupted…';
+              break;
+            case 'failed':
+            case 'closed':
+              end(session, 'Voice connection ended. Microphone off.');
+              break;
+          }
+        };
+        const events = peer.createDataChannel('oai-events');
+        events.onmessage = message => readEvent(session, message);
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        if (current !== session) return;
+
+        session.requested = true;
+        const answer = await bridge.postMessage({action: 'start', sdp: peer.localDescription.sdp});
+        if (current !== session) return;
+        if (typeof answer.sdp !== 'string' || !answer.sdp.startsWith('v=0')) throw new Error('Invalid answer');
+        const seconds = Number.isInteger(answer.maxSeconds) && answer.maxSeconds > 0
+          ? Math.min(answer.maxSeconds, 300) : 300;
+        clearTimeout(session.timer);
+        session.timer = setTimeout(() => end(session, 'Call time limit reached. Microphone off.'), seconds * 1000);
+        await peer.setRemoteDescription({type: 'answer', sdp: answer.sdp});
+      } catch (error) {
+        if (current !== session) return;
+        if (error?.name === 'NotAllowedError') {
+          await end(session, 'Microphone access denied. Check iPhone microphone permissions.');
+        } else if (error?.name === 'NotFoundError') {
+          await end(session, 'No microphone found on the active audio route.');
+        } else {
+          const detail = typeof error === 'string' ? error : error?.message;
+          const appMessage = typeof detail === 'string' && detail.startsWith('JARVIS: ') ? detail.slice(8) : '';
+          await end(session, appMessage || 'Could not connect to Live Voice. Microphone off.');
+        }
+      }
+    }
+
+    start.addEventListener('click', connect);
+    mute.addEventListener('click', () => {
+      if (!current?.connected) return;
+      current.muted = !current.muted;
+      current.stream.getAudioTracks().forEach(track => { track.enabled = !current.muted; });
+      status.textContent = current.muted ? 'Microphone muted' : 'Microphone on · Listening';
+      controls();
+    });
+    stop.addEventListener('click', () => end(current, 'Conversation ended. Microphone off.'));
+    play.addEventListener('click', () => reply.play().then(() => { play.hidden = true; }).catch(() => {
+      status.textContent = 'Reply audio did not start. Check your active audio route.';
+    }));
+    window.jarvisStopVoice = () => end(current, 'Conversation ended. Microphone off.');
+    window.addEventListener('pagehide', window.jarvisStopVoice);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) window.jarvisStopVoice();
+    });
+    if (!bridge) status.textContent = 'Open Live Voice inside the JARVIS app.';
+    controls();
+  </script>
+</body>
+</html>
