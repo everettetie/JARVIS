@@ -3,6 +3,8 @@
 <plist version="1.0"><dict>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleTypeRole</key><string>Editor</string><key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string><key>CFBundleURLSchemes</key><array><string>everettetiejarvis</string></array></dict></array>
 <key>MWDAT</key><dict><key>AppLinkURLScheme</key><string>everettetiejarvis://</string><key>MetaAppID</key><string>0</string><key>ClientToken</key><string></string><key>TeamID</key><string>$(DEVELOPMENT_TEAM)</string></dict>
+<key>LSApplicationQueriesSchemes</key><array><string>fb-viewapp</string></array>
+<key>UISupportedExternalAccessoryProtocols</key><array><string>com.meta.ar.wearable</string></array>
 <key>UIBackgroundModes</key><array><string>bluetooth-central</string><string>bluetooth-peripheral</string></array>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Connect to your Meta glasses when you request it.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Receive live camera frames from your glasses over Wi-Fi.</string>

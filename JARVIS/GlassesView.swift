@@ -8,6 +8,9 @@ import MWDATCamera
 final class GlassesModel {
     var status = "Ready"
     var registration = "Unknown"
+    var deviceCount = 0
+    var eligible = false
+    var permission = "Not checked"
     var frame: UIImage?
     var connected = false
     var connecting = false
@@ -21,13 +24,42 @@ final class GlassesModel {
     private let tokens = ListenerTokenBag()
     private var sessionTask: Task<Void, Never>?
     init() {
-        do { try Wearables.configure(); configured = true }
+        do { try Wearables.configure(); selector = AutoDeviceSelector(wearables: Wearables.shared); configured = true }
         catch { status = "SDK configuration: " + error.localizedDescription }
     }
     func observe() async {
         guard configured else { return }
         for await state in Wearables.shared.registrationStateStream() {
             registration = String(describing: state)
+        }
+    }
+    func observeDevices() async {
+        guard configured else { return }
+        for await devices in Wearables.shared.devicesStream() {
+            deviceCount = devices.count
+        }
+    }
+    func observeEligibility() async {
+        guard let selector else { return }
+        for await device in selector.activeDeviceStream() {
+            eligible = device != nil
+        }
+    }
+    func authorizeCamera() async {
+        guard configured, !busy else { return }
+        busy = true
+        defer { busy = false }
+        status = "Checking camera access…"
+        do {
+            if let current = try? await Wearables.shared.checkPermissionStatus(.camera), current == .granted {
+                permission = "Granted"; status = "Camera access granted"; return
+            }
+            let result = try await Wearables.shared.requestPermission(.camera)
+            permission = result == .granted ? "Granted" : "Denied"
+            status = "Camera access: " + permission
+        } catch {
+            permission = "Error: " + error.localizedDescription
+            status = permission
         }
     }
     func register() async {
@@ -57,8 +89,11 @@ final class GlassesModel {
         status = "Searching for glasses…"
         connecting = true
         do {
-            let selected = AutoDeviceSelector(wearables: Wearables.shared)
-            selector = selected
+            guard let selected = selector, eligible else {
+                connecting = false
+                status = "No eligible glasses yet. Request camera access and check discovery below."
+                return
+            }
             let s = try Wearables.shared.createSession(deviceSelector: selected)
             let states = s.stateStream()
             session = s
@@ -129,7 +164,6 @@ final class GlassesModel {
         sessionTask = nil
         session?.stop()
         session = nil
-        selector = nil
         connected = false
         status = "Disconnected"
     }
@@ -145,6 +179,8 @@ struct GlassesView: View {
                     Label(model.status, systemImage: "waveform.path.ecg")
                     Text("Registration: " + model.registration).font(.caption)
                     Text(model.connected ? "Device session connected" : "Device session not connected").font(.caption)
+                    Text("Discovered devices: " + String(model.deviceCount) + " | Eligible: " + (model.eligible ? "Yes" : "No")).font(.caption)
+                    Text("Camera permission: " + model.permission).font(.caption)
                     if let frame = model.frame {
                         Image(uiImage: frame).resizable().scaledToFit().frame(maxHeight: 300)
                     } else {
@@ -153,6 +189,7 @@ struct GlassesView: View {
                             .overlay { Label("No live camera feed", systemImage: "camera").foregroundStyle(.white) }
                     }
                     Button("1. Register with Meta AI") { Task { await model.register() } }.disabled(!model.configured)
+                    Button("Request camera access in Meta AI") { Task { await model.authorizeCamera() } }.disabled(!model.configured || model.busy)
                     Button(model.connecting ? "2. Connecting… (tap to retry)" : "2. Connect glasses") { model.connect() }.disabled(!model.configured || model.connected)
                     Button("3. Allow camera and start preview") { Task { await model.startPreview() } }.disabled(!model.connected || model.busy || model.previewing)
                     Button("Stop camera") { model.stopPreview() }.disabled(!model.previewing)
@@ -163,6 +200,8 @@ struct GlassesView: View {
             }.navigationTitle("JARVIS Vision")
         }
         .task { await model.observe() }
+        .task { await model.observeDevices() }
+        .task { await model.observeEligibility() }
         .onDisappear { model.stop() }
         .onChange(of: scenePhase) { _, phase in if phase == .background && model.previewing { model.stop() } }
     }
