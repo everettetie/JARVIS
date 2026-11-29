@@ -192,6 +192,8 @@ struct JarvisCompanionView: View {
                             capture()
                         }
                         .disabled(capturing || launching)
+                        NavigationLink("Dot camera companion") { JarvisDotCompanionView(glasses: glasses) }
+                            .disabled(capturing || launching)
                         Button("Connect or preview glasses", systemImage: "eyeglasses", action: onOpenGlasses)
                             .disabled(capturing)
                         if let latestSnapshot {

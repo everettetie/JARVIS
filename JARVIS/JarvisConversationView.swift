@@ -13,10 +13,10 @@ struct JarvisAttachment: Identifiable {
     let image: UIImage
     let source: Source
 
-    func dataURL() throws -> String {
+    func dataURL(maxEdge: CGFloat = 768, maxBytes: Int = 400_000) throws -> String {
         let longestEdge = max(image.size.width, image.size.height)
         guard longestEdge.isFinite, longestEdge > 0 else { throw AttachmentError.encoding }
-        let scale = min(1, 768 / longestEdge)
+        let scale = min(1, maxEdge / longestEdge)
         let size = CGSize(
             width: max(1, floor(image.size.width * scale)),
             height: max(1, floor(image.size.height * scale))
@@ -30,7 +30,7 @@ struct JarvisAttachment: Identifiable {
             image.draw(in: CGRect(origin: .zero, size: size))
         }
         for quality in [0.75, 0.55, 0.35] {
-            guard let data = resized.jpegData(compressionQuality: quality), data.count <= 400_000 else {
+            guard let data = resized.jpegData(compressionQuality: quality), data.count <= maxBytes else {
                 continue
             }
             return "data:image/jpeg;base64," + data.base64EncodedString()

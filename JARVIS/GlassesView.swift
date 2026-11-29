@@ -28,6 +28,8 @@ final class GlassesModel {
     var registered: Bool { registrationState == .registered }
     var registration: String { registrationState.map { String(describing: $0) } ?? "Unknown" }
 
+    private(set) var companionVisionID: UUID?
+
     private var selector: AutoDeviceSelector?
     private var session: DeviceSession?
     private var sessionError: DeviceSessionError?
@@ -264,8 +266,24 @@ final class GlassesModel {
         cameraStatus = "Glasses camera permission: " + error.localizedDescription
     }
 
-    func startPreview() async {
-        guard let session, connected, !busy, !previewing else { return }
+    func reserveCompanionVision(_ id: UUID) -> Bool {
+        guard configured, session == nil, !connecting, !busy, !capturingSnapshot,
+              !previewing, companionVisionID == nil else { return false }
+        registrationState = Wearables.shared.registrationState
+        guard registered else { return false }
+        connect()
+        guard connecting else { return false }
+        companionVisionID = id
+        return true
+    }
+
+    func releaseCompanionVision(_ id: UUID) {
+        guard id == companionVisionID else { return }
+        stop()
+    }
+
+    func startPreview(forCompanion id: UUID? = nil) async {
+        guard id == companionVisionID, let session, connected, !busy, !previewing else { return }
         busy = true
         defer { busy = false }
         do {
@@ -295,13 +313,16 @@ final class GlassesModel {
         let stream = newCamera.stream
         cameraTokens = [
             stream.videoFramePublisher.listen { [weak self] value in
+                let received = ContinuousClock().now
+                let receivedAt = Date.now
                 guard let self, let image = value.makeUIImage() else { return }
                 Task { @MainActor in
-                    guard self.previewID == id, self.connected else { return }
+                    guard self.previewID == id, self.connected,
+                          self.lastFrameTime.map({ received > $0 }) ?? true else { return }
                     if self.frame == nil { self.cameraStatus = "Glasses camera live." }
                     self.frame = image
-                    self.lastFrameTime = ContinuousClock().now
-                    self.lastFrameCapturedAt = .now
+                    self.lastFrameTime = received
+                    self.lastFrameCapturedAt = receivedAt
                     self.previewTimeout?.cancel()
                 }
             },
@@ -365,10 +386,16 @@ final class GlassesModel {
         return frame
     }
 
+    func companionFrame(for id: UUID) -> (image: UIImage, received: ContinuousClock.Instant, at: Date)? {
+        guard id == companionVisionID, let image = latestCameraFrame(),
+              let received = lastFrameTime, let at = lastFrameCapturedAt else { return nil }
+        return (image, received, at)
+    }
+
     /// Captures a new frame while JARVIS is in the foreground. This does not use the microphone.
     /// A connection or preview started only for this capture is stopped before the method returns.
     func captureSnapshot(timeout: Duration = .seconds(40)) async throws -> JarvisSnapshot {
-        guard !capturingSnapshot, !busy else { throw SnapshotCaptureError.busy }
+        guard companionVisionID == nil, !capturingSnapshot, !busy else { throw SnapshotCaptureError.busy }
         guard configured else { throw SnapshotCaptureError.connection(status) }
         guard timeout >= .seconds(1), timeout <= .seconds(60) else {
             throw SnapshotCaptureError.timeout("Choose a capture timeout between 1 and 60 seconds.")
@@ -480,6 +507,7 @@ final class GlassesModel {
     /// A foreground capture started by Home or Shortcuts can finish when this tab disappears.
     /// Its cleanup then ends the old preview instead of leaving the camera running off screen.
     func stopForViewDeparture() {
+        guard companionVisionID == nil else { return }
         if capturingSnapshot {
             stopAfterSnapshot = true
         } else {
@@ -513,6 +541,7 @@ final class GlassesModel {
     }
 
     func stop(message: String = "Disconnected") {
+        companionVisionID = nil
         connectionTimeout?.cancel()
         connectionTimeout = nil
         connectionTask?.cancel()
