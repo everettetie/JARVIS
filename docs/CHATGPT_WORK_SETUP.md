@@ -63,6 +63,20 @@ If an existing shortcut already launches the ChatGPT experience you want, enter 
 
 Do not append a generic ChatGPT **Voice** action expecting it to inherit the Work thread opened by the preceding action. That destination behavior is not established by the observed action settings or the official documentation. The reliable starting point remains Voice selected inside the intended Work conversation.
 
+### JARVIS Look: ask about a glasses snapshot
+
+Create a shortcut named **JARVIS Look** with these actions:
+
+1. Optionally add **Dictate Text** to capture your question. If you prefer a fixed question, skip this action and use text such as “Describe what is in this image and tell me what needs my attention.”
+2. Add **Capture JARVIS snapshot**. This opens JARVIS, captures a fresh still from the registered glasses, and returns a JPEG file. Keep the iPhone awake and JARVIS open until capture finishes.
+3. Add the ChatGPT image-question action available on your phone, such as **Ask ChatGPT about an image with a prompt**. Use the JPEG output from **Capture JARVIS snapshot** as the image, and select the output of **Dictate Text** as the question, or enter the fixed question. Select these earlier action outputs explicitly in Shortcuts; the capture step's output is the image, not the dictated question.
+4. If that ChatGPT action returns answer text to Shortcuts, add **Speak Text** and give it that answer. If the action presents its response only in ChatGPT, use the response there and omit this final action.
+5. Save **JARVIS Look** and run it from Siri or the Action button when you want to ask about a view.
+
+The ChatGPT action names above come from the actions available on this iPhone. Its exact field labels and returned-answer behavior depend on the installed ChatGPT action; the recipe does not assume hidden parameters. Use **Get latest JARVIS snapshot** in place of the capture action when you intentionally want to ask about the saved still.
+
+This is a separate, on-demand image question. The recipe does not configure continuous vision or target an existing Voice call. It uses the ChatGPT app's action and the account's available access, with no JARVIS API backend required.
+
 ## Share a glasses snapshot
 
 Complete the existing glasses registration and camera permission flow in JARVIS's **Glasses** tab. With the glasses connected, choose **Share snapshot**, or select **Capture a glasses snapshot** on JARVIS Home. JARVIS captures a fresh image, saves that explicit capture locally with its timestamp, and opens the iOS share sheet. Use **Share saved snapshot** to share that same capture later.

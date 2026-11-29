@@ -29,9 +29,21 @@ Use the existing Xcode installation and signing workflow for this app:
 1. Install **Xcode 27 or newer with Swift 6.4 or newer**, then open `JARVIS.xcodeproj`.
 2. Select the shared **JARVIS** scheme and the existing development team under **Signing & Capabilities**. Preserve the existing bundle identifier and Meta registration configuration.
 3. Select the connected iPhone and use **Product > Run** to install the app. The deployment target is **iOS 26.2**.
-4. For the existing TestFlight distribution, archive the same signed target and distribute through the existing App Store Connect app. This repository does not provision a new account or upload builds automatically.
+4. For the existing TestFlight distribution, use the Xcode Cloud release path below, or archive the same signed target through the existing Xcode distribution workflow.
 
 The project pins [Meta Wearables Device Access Toolkit for iOS](https://github.com/meta/meta-wearables-dat-ios) to **1.1.0**, revision `2c772e03e6a2e74282ac6564c2424acf6e58d8f0`. Its checked-in binary interfaces use Swift 6.4, which is why a newer compiler is required even though the project was originally created with Xcode 26.3. Keep `Package.resolved` with the project. Physical glasses features require Meta registration, permissions, and compatible hardware.
+
+### Release through the existing Xcode Cloud workflow
+
+Use the existing Apple account, JARVIS app record, workflow, and TestFlight group:
+
+1. Sign in to **App Store Connect**, open **JARVIS > Xcode Cloud**, and edit the existing distribution workflow.
+2. In **Environment**, choose an available stable **Xcode 27 or newer** with **Swift 6.4 or newer**, and a compatible macOS version. Save the workflow. The older Xcode 26 compiler cannot import the pinned Meta framework interfaces. [Apple: workflow environment](https://developer.apple.com/documentation/xcode/xcode-cloud-workflow-reference)
+3. Keep the **JARVIS** scheme's iOS **Archive** action configured for distribution. In **Post-actions**, use the existing TestFlight distribution action and select the existing tester group. Preserve the app's signing and bundle identifier. [Apple: TestFlight distribution](https://developer.apple.com/documentation/xcode/distributing-your-xcode-cloud-builds-through-testflight)
+4. After the changes are merged into **main**, start a build of **main** in that workflow, or let its existing main-branch trigger start it. Use the merged revision for the release.
+5. Let the archive, App Store Connect processing, and TestFlight post-action finish. Install the new build from JARVIS's existing entry in TestFlight once it is available to the group.
+
+These steps configure and run the signed release in the existing Apple account. The GitHub simulator workflow below does not change Xcode Cloud settings or publish to TestFlight. A release is complete only when Apple shows the processed build available to the intended tester group.
 
 ### Build gate
 
