@@ -66,6 +66,8 @@ struct JARVISApp: App {
             }
             .onOpenURL { url in
                 guard url.scheme == "everettetiejarvis" else { return }
+                // Only the active system authentication session consumes its return.
+                if url.host == CompanionMedia.pairing.callbackHost || url.host == CompanionMedia.glasses.callbackHost { return }
                 if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                     .contains(where: { $0.name == "metaWearablesAction" }) == true {
                     Task { await glasses.handle(url) }

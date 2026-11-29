@@ -11,32 +11,89 @@ struct JarvisDotCompanionView: View {
     @State private var viewerAddress = ""
     @Environment(\.scenePhase) private var phase
 
+    @State private var authorization = CompanionAuthorization()
+    @State private var useExistingCompanion = false
+    private let site = CompanionSiteConfiguration.bundled
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(companion.status).font(.headline)
-            if companion.page == nil {
-                TextField("Private Command Center URL", text: $viewerAddress)
-                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Use my private viewer") { companion.configure(viewerAddress) }
-            } else if companion.running {
-                Button("Stop glasses camera", role: .destructive) { companion.stop() }
-            } else if companion.paired {
-                Button("Start sharing glasses for 60 seconds") { companion.start(glasses) }
-                Button("Unpair") { companion.disconnect() }
-            } else {
-                Button("Pair this iPhone") { companion.pair() }
-                    .disabled(!companion.ready || companion.pairing || phase != .active)
+            if site != nil {
+                Picker("Companion", selection: $useExistingCompanion) {
+                    Text("Private pairing").tag(false)
+                    Text("Original companion").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: useExistingCompanion) { _, _ in
+                    authorization.cancel()
+                    companion.disconnect()
+                }
             }
-            Text("Keep JARVIS open while speaking to your Dot. Each observation shares a fresh photo with your private Command Center.")
-                .font(.footnote)
-            if companion.page != nil { CommandCenterWebView(bridge: companion) }
+            if let site, !useExistingCompanion {
+                Text(authorization.status).font(.headline)
+                if let code = authorization.matchCode {
+                    Text(code).font(.title.monospacedDigit())
+                    if !authorization.inBrowser && !authorization.confirmed {
+                        Button("Continue in system browser") { authorization.continueInBrowser() }
+                            .disabled(phase != .active)
+                    }
+                    if authorization.confirmed, site.media != .pairing {
+                        if authorization.running || authorization.starting {
+                            if site.media == .synthetic && authorization.running {
+                                Button("Move synthetic target") { authorization.moveTarget() }
+                            }
+                            Button("Stop sharing", role: .destructive) { authorization.cancel() }
+                        } else {
+                            Button(site.media == .synthetic ? "Start synthetic target" : "Start glasses for up to 60 seconds") {
+                                authorization.start(glasses)
+                            }
+                            .disabled(phase != .active)
+                        }
+                    }
+                    if !authorization.running && !authorization.starting {
+                        Button("End pairing") { authorization.cancel() }
+                    }
+                } else {
+                    Button("Pair this iPhone") { authorization.prepare(site: site) }
+                        .disabled(phase != .active)
+                    Link("Open private viewer", destination: site.viewer)
+                }
+            } else {
+                existingCompanion
+            }
         }
         .padding(.horizontal)
         .navigationTitle("Dot camera companion")
-        .onDisappear { companion.disconnect() }
-        .onChange(of: phase) { _, newPhase in
-            if newPhase != .active { companion.disconnect() }
+        .onDisappear {
+            authorization.cancel()
+            companion.disconnect()
         }
+        .onChange(of: phase) { _, newPhase in
+            if newPhase == .background { authorization.cancel() }
+            if newPhase != .active {
+                authorization.leaveForeground()
+                companion.disconnect()
+            }
+        }
+    }
+
+    @ViewBuilder private var existingCompanion: some View {
+        Text(companion.status).font(.headline)
+        if companion.page == nil {
+            TextField("Private Command Center URL", text: $viewerAddress)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Use my private viewer") { companion.configure(viewerAddress) }
+        } else if companion.running {
+            Button("Stop glasses camera", role: .destructive) { companion.stop() }
+        } else if companion.paired {
+            Button("Start sharing glasses for 60 seconds") { companion.start(glasses) }
+            Button("Unpair") { companion.disconnect() }
+        } else {
+            Button("Pair this iPhone") { companion.pair() }
+                .disabled(!companion.ready || companion.pairing || phase != .active)
+        }
+        Text("Keep JARVIS open while speaking to your Dot. Each observation shares a fresh photo with your private Command Center.")
+            .font(.footnote)
+        if companion.page != nil { CommandCenterWebView(bridge: companion) }
     }
 }
 
