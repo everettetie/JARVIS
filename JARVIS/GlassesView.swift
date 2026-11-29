@@ -162,6 +162,10 @@ final class GlassesModel {
             for await error in errors {
                 guard !Task.isCancelled, session === newSession else { return }
                 showConnectionError(error)
+                if companionVisionID != nil, error == .dwaUnavailable {
+                    stop(message: connectionMessage(error))
+                    return
+                }
             }
             await stateObservation
             guard !Task.isCancelled, session === newSession else { return }
@@ -210,6 +214,8 @@ final class GlassesModel {
                 return "No glasses found. Check pairing in Meta AI, turn on Bluetooth, and open the glasses."
             }
             return "Meta AI knows about your glasses, but none are ready. Confirm the glasses are connected and the glasses developer app is installed."
+        case .dwaUnavailable:
+            return "Meta could not reach the DAT Wearables App on the glasses. Check the glasses connection and DAT app in Meta AI."
         case .notRegistered:
             return "Register JARVIS with Meta AI before connecting."
         case .datAppOnTheGlassesUpdateRequired:
@@ -243,14 +249,23 @@ final class GlassesModel {
         }
     }
 
-    private func requestCameraAccess(for activeSession: DeviceSession? = nil) async throws -> Bool {
+    private func requestCameraAccess(for activeSession: DeviceSession? = nil, allowPrompt: Bool = true) async throws -> Bool {
         cameraStatus = "Checking glasses camera permission…"
         let wearables = Wearables.shared
-        let currentPermission = try? await wearables.checkPermissionStatus(.camera)
+        let currentPermission: PermissionStatus?
+        if allowPrompt {
+            currentPermission = try? await wearables.checkPermissionStatus(.camera)
+        } else {
+            currentPermission = try await wearables.checkPermissionStatus(.camera)
+        }
         guard registered, !Task.isCancelled, activeSession == nil || session === activeSession else { return false }
         let result: PermissionStatus
         if currentPermission == .granted {
             result = .granted
+        } else if !allowPrompt {
+            cameraPermission = "Not granted"
+            cameraStatus = "Tap Request camera access in Meta AI before pairing."
+            return false
         } else {
             cameraStatus = "Allow camera access in Meta AI."
             result = try await wearables.requestPermission(.camera)
@@ -264,6 +279,20 @@ final class GlassesModel {
     private func reportCameraAccessError(_ error: Error) {
         cameraPermission = "Unavailable"
         cameraStatus = "Glasses camera permission: " + error.localizedDescription
+    }
+
+    func companionPairingProblem() async -> String? {
+        guard configured else { return status }
+        registrationState = Wearables.shared.registrationState
+        guard registered else { return "Register JARVIS with Meta AI in the Glasses tab before pairing." }
+        guard session == nil, !connecting, !busy, !capturingSnapshot, !previewing,
+              companionVisionID == nil else { return "Stop the other glasses session before pairing." }
+        do {
+            if try await requestCameraAccess(allowPrompt: false) { return nil }
+            return cameraStatus ?? "Camera permission could not be confirmed."
+        } catch {
+            return "Glasses camera permission: " + error.localizedDescription
+        }
     }
 
     func reserveCompanionVision(_ id: UUID) -> Bool {
@@ -287,7 +316,7 @@ final class GlassesModel {
         busy = true
         defer { busy = false }
         do {
-            guard try await requestCameraAccess(for: session), connected, self.session === session else { return }
+            guard try await requestCameraAccess(for: session, allowPrompt: id == nil), connected, self.session === session else { return }
         } catch {
             if self.session === session { reportCameraAccessError(error) }
             return

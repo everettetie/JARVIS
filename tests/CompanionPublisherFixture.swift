@@ -36,6 +36,10 @@ struct CompanionPublisherFixture {
                 switch command {
                 case "ping": try await emit(["requested": device.ping()])
                 case "start": _ = try await device.start(); try emit(["started":true])
+                case "poll-empty":
+                    var pending = false
+                    try await device.poll { pending = true; return nil }
+                    try emit(["awaitingFrame": pending])
                 case "poll": try await device.poll { .init(jpeg: frame, capturedAt: .now) }; try emit(["polled":true])
                 case "move": frame = try Data(contentsOf: URL(fileURLWithPath: args[5])); try emit(["moved":true])
                 case "unlisted":

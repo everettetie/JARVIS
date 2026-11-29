@@ -16,7 +16,7 @@ private final class CompanionNoRedirect: NSObject, URLSessionTaskDelegate {
 
 @MainActor
 final class CompanionPublisher {
-    enum Failure: Error { case endpoint, protocolError, stopped }
+    enum Failure: Error { case endpoint, protocolError, stopped, rejected(Int), expiredLease }
     struct Frame {
         let jpeg: Data
         let capturedAt: Date
@@ -58,8 +58,9 @@ final class CompanionPublisher {
     }
 
     private func post(_ op: String, _ data: [String: Any] = [:]) async throws -> [String: Any] {
-        guard op == "stop" || (!ended && (phone.site.closesAt.map { Date.now < $0 } ?? true)) else {
-            throw Failure.stopped
+        if op != "stop" {
+            guard !ended else { throw Failure.stopped }
+            if let cutoff = phone.site.closesAt, Date.now >= cutoff { throw Failure.expiredLease }
         }
         let fields: [Any] = [protocolName, phone.origin, audience, "phone", phone.id, op,
                              Int(Date().timeIntervalSince1970 * 1000), UUID().uuidString.lowercased(), data]
@@ -85,8 +86,8 @@ final class CompanionPublisher {
         // A reader can time out while this phone prepares its response. The next
         // signed poll checks the session independently.
         if op == "reply" && http.statusCode == 410 { return ["accepted": false] }
-        guard http.statusCode == 200,
-              http.mimeType == "application/json", response.count <= 92000,
+        guard http.statusCode == 200 else { throw Failure.rejected(http.statusCode) }
+        guard http.mimeType == "application/json", response.count <= 92000,
               let json = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw Failure.protocolError }
         return json
     }
@@ -97,9 +98,11 @@ final class CompanionPublisher {
         guard !ended, deadline == nil else { throw Failure.stopped }
         let reply = try await post("start")
         let now = Int(Date().timeIntervalSince1970 * 1000)
-        guard !ended, let expires = reply["expires"] as? Int, expires > now else { throw Failure.stopped }
+        guard !ended else { throw Failure.stopped }
+        guard let expires = reply["expires"] as? Int else { throw Failure.protocolError }
+        guard expires > now else { throw Failure.expiredLease }
         let cutoff = phone.site.closesAt.map { Int($0.timeIntervalSince1970 * 1000) } ?? expires
-        guard cutoff > now else { throw Failure.stopped }
+        guard cutoff > now else { throw Failure.expiredLease }
         let lease = Duration.milliseconds(min(60000, min(cutoff, expires) - now))
         deadline = ContinuousClock().now.advanced(by: lease)
         return lease
@@ -117,11 +120,14 @@ final class CompanionPublisher {
         _ = try? await post("stop")
     }
 
-    func poll(frame: () async throws -> Frame?) async throws {
+    func poll(onHeartbeat: () -> Void = {}, frame: () async throws -> Frame?) async throws {
         guard let deadline, !ended, ContinuousClock().now < deadline else { throw Failure.stopped }
         try Task.checkCancellation()
         let pending = try await post("pending")
+        try Task.checkCancellation()
+        guard !ended, ContinuousClock.now < deadline else { throw Failure.stopped }
         guard let tickets = pending["tickets"] as? [[String: String]], tickets.count <= 2 else { throw Failure.protocolError }
+        onHeartbeat()
         for ticket in tickets {
             guard !ended, ContinuousClock().now < deadline else { throw Failure.stopped }
             guard let raw = ticket["msg"], raw.count < 2048, let bytes = CompanionPairingAttempt.decode(raw),
@@ -138,7 +144,7 @@ final class CompanionPublisher {
                   let publicBytes = Data(base64Encoded: pub) else { throw Failure.protocolError }
             let now = Int(Date().timeIntervalSince1970 * 1000)
             guard at <= now+500, until > now, until <= at+4000,
-                  seen.count < 240, seen.insert(id).inserted else { continue }
+                  seen.count < 240, !seen.contains(id) else { continue }
             try Task.checkCancellation()
             guard let sample = try await frame() else { continue }
             let captured = Int(sample.capturedAt.timeIntervalSince1970 * 1000)
@@ -161,6 +167,10 @@ final class CompanionPublisher {
             guard !ended, ContinuousClock().now < deadline else { throw Failure.stopped }
             var reply: [String: Any] = ["id": id, "captured": captured, "envelope": envelope]
             if phone.site.media == .glasses { reply["source"] = "glasses" }
+            // A poll can precede camera readiness. Retry that signed ticket until
+            // a fresh sample is available or the original ticket expires.
+            guard Date.now.timeIntervalSince1970 * 1000 < Double(until),
+                  seen.insert(id).inserted else { continue }
             _ = try await post("reply", reply)
         }
     }

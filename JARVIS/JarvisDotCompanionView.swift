@@ -43,6 +43,10 @@ struct JarvisDotCompanionView: View {
                             }
                             Button("Stop sharing", role: .destructive) { authorization.cancel() }
                         } else {
+                            if site.media == .glasses {
+                                Text("iOS may ask for Local Network access when Start connects to your glasses.")
+                                    .font(.footnote)
+                            }
                             Button(site.media == .synthetic ? "Start synthetic target" : "Start glasses for up to 60 seconds") {
                                 authorization.start(glasses)
                             }
@@ -53,8 +57,19 @@ struct JarvisDotCompanionView: View {
                         Button("End pairing") { authorization.cancel() }
                     }
                 } else {
-                    Button("Pair this iPhone") { authorization.prepare(site: site) }
-                        .disabled(phase != .active)
+                    if site.media == .glasses, ["Not granted", "Denied"].contains(glasses.cameraPermission) {
+                        Button("Request camera access in Meta AI") {
+                            Task {
+                                await glasses.authorizeCamera()
+                                if authorization.matchCode == nil, let message = glasses.cameraStatus {
+                                    authorization.cancel(message)
+                                }
+                            }
+                        }
+                        .disabled(phase != .active || glasses.busy)
+                    }
+                    Button("Pair this iPhone") { authorization.prepare(site: site, glasses: glasses) }
+                        .disabled(phase != .active || glasses.busy)
                     Link("Open private viewer", destination: site.viewer)
                 }
             } else {
@@ -64,13 +79,12 @@ struct JarvisDotCompanionView: View {
         .padding(.horizontal)
         .navigationTitle("Dot camera companion")
         .onDisappear {
-            authorization.cancel()
+            authorization.leaveForeground(background: true)
             companion.disconnect()
         }
         .onChange(of: phase) { _, newPhase in
-            if newPhase == .background { authorization.cancel() }
             if newPhase != .active {
-                authorization.leaveForeground()
+                authorization.leaveForeground(background: newPhase == .background)
                 companion.disconnect()
             }
         }
