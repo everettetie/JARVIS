@@ -69,7 +69,7 @@ struct CompanionSiteConfiguration {
         return Self(viewer: viewURL, approval: pairURL, verificationKey: key, callbackScheme: callbackScheme, relay: exchange, media: media, closesAt: closesAt)
     }
 
-    static var bundled: Self? {
+    static let bundled: Self? = {
         guard let file = Bundle.main.url(forResource: "CompanionSite", withExtension: "plist"),
               let data = try? Data(contentsOf: file),
               let values = try? PropertyListDecoder().decode([String: String].self, from: data),
@@ -79,7 +79,7 @@ struct CompanionSiteConfiguration {
               let schemes = types.first?["CFBundleURLSchemes"] as? [String], let scheme = schemes.first else { return nil }
         guard let media = CompanionMedia(rawValue: values["media"] ?? "pairing") else { return nil }
         return validated(viewer: viewer, approval: approval, verificationKey: pin, callbackScheme: scheme, relay: values["relay"], media: media, closesUTC: values["closesUTC"])
-    }
+    }()
 }
 
 // Only signed public evidence travels through the system browser. This receipt

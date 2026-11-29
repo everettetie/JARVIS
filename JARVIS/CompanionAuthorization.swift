@@ -5,14 +5,24 @@ import UIKit
 
 @MainActor @Observable
 final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationContextProviding {
-    private(set) var status = "Camera off. Check pairing with your owner-private Command Center."
+    private(set) var status = "Sharing is off. Check pairing with your owner-private Command Center."
     private(set) var matchCode: String?
     private(set) var inBrowser = false
     private(set) var confirmed = false
     private(set) var running = false
     private(set) var starting = false
+    enum Consent { case unconfirmed, requesting, granted }
+    private(set) var consent = Consent.unconfirmed
+    private(set) var frameAccepted = false
+    private(set) var relayStatus = "Private relay unchecked."
+    @ObservationIgnored private var consentHandoffStarted = false
+    // A pairing created from a preview is bound to that exact stream; Start cannot fall back to reconnecting.
+    private(set) var pairedPreview: UUID?
+    @ObservationIgnored private var consentDeadline: ContinuousClock.Instant?
     private(set) var blueTarget = false
     @ObservationIgnored private var publisher: CompanionPublisher?
+    @ObservationIgnored private var relayConfirmedAfterFrame = false
+    private static let heartbeatLimit = Duration.seconds(7)
     @ObservationIgnored private var heartbeatTimeout: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var startup: Task<Void, Never>?
@@ -29,7 +39,13 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
         anchor ?? ASPresentationAnchor()
     }
 
-    func cancel(_ message: String = "Pairing ended. Camera off.") {
+    func cancel(_ message: String = "Pairing ended. Sharing is off.") {
+        consent = .unconfirmed
+        consentHandoffStarted = false
+        consentDeadline = nil
+        pairedPreview = nil
+        frameAccepted = false
+        relayConfirmedAfterFrame = false
         expiry?.cancel()
         heartbeatTimeout?.cancel()
         heartbeatTimeout = nil
@@ -60,35 +76,68 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
         status = message
     }
 
-    func prepare(site: CompanionSiteConfiguration, glasses: GlassesModel) {
-        guard startup == nil else { return }
-        guard site.media == .glasses, site.closesAt.map({ $0 > Date.now }) ?? true else {
-            beginPairing(site: site)
+    func requestPermission(site: CompanionSiteConfiguration, glasses: GlassesModel) {
+        guard site.media == .glasses, foreground, attempt == nil, startup == nil,
+              consent == .unconfirmed, !glasses.busy else { return }
+        guard site.closesAt.map({ $0 > Date.now }) ?? true else {
+            cancel("The owner-approved device trial has ended.")
             return
         }
-        status = "Checking glasses camera permission before pairing…"
+        let limit = ContinuousClock.now.advanced(by: .seconds(90))
+        consentDeadline = limit
+        consent = .requesting
+        relayStatus = "Private relay unchecked."
+        status = "Finish the camera permission request in Meta AI. Sharing is off."
         timer = Task {
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            cancel("Meta did not confirm camera permission within 10 seconds. Camera off.")
+            do { try await ContinuousClock().sleep(until: limit) } catch { return }
+            cancel("Permission unconfirmed. Finish or close any open request in Meta AI before trying again.")
         }
         startup = Task {
-            let problem = await glasses.companionPairingProblem()
+            guard !Task.isCancelled, foreground else {
+                if !Task.isCancelled { cancel("Return to JARVIS to request permission.") }
+                return
+            }
+            consentHandoffStarted = true
+            let problem = await glasses.requestCompanionPermission()
             guard !Task.isCancelled else { return }
-            timer?.cancel()
-            timer = nil
+            if let problem { cancel(problem); return }
+            // The signed-in SDK may answer before iOS has finished returning from Meta AI.
+            while !foreground && ContinuousClock.now < limit {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            guard !Task.isCancelled, consentDeadline == limit, .now < limit else { return }
             startup = nil
-            guard foreground else { cancel("Return to JARVIS to pair. Camera off."); return }
-            if let problem { status = problem; return }
-            beginPairing(site: site)
+            consentHandoffStarted = false
+            consent = .granted
+            status = "Meta verified camera permission. Tap Pair this iPhone. Sharing is off."
         }
+    }
+
+    func prepare(site: CompanionSiteConfiguration, glasses: GlassesModel, preview: UUID? = nil) {
+        guard startup == nil, attempt == nil, foreground else { return }
+        if site.media == .glasses {
+            if let preview {
+                guard glasses.availablePreviewID == preview else {
+                    cancel("The local preview ended. Sharing is off."); return
+                }
+            } else {
+                guard consent == .granted, let consentDeadline, .now < consentDeadline else {
+                    cancel("Permission unconfirmed. Tap Request camera access in Meta AI."); return
+                }
+                if let problem = glasses.companionPairingProblem() { cancel(problem); return }
+            }
+        }
+        beginPairing(site: site)
+        if attempt != nil { pairedPreview = preview }
     }
 
     private func beginPairing(site: CompanionSiteConfiguration) {
         cancel()
         if let closesAt = site.closesAt, Date.now >= closesAt {
-            status = "The owner-approved device trial has ended. Camera off."
+            status = "The owner-approved device trial has ended. Sharing is off."
             return
         }
+        relayStatus = "Private relay unchecked."
         let pairing = CompanionPairingAttempt(site: site)
         attempt = pairing
         matchCode = pairing.matchCode
@@ -98,7 +147,7 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
         deadline = ContinuousClock().now.advanced(by: lifetime)
         timer = Task {
             do { try await Task.sleep(for: lifetime) } catch { return }
-            if attempt?.id == pairing.id { cancel("Pairing expired. Camera off.") }
+            if attempt?.id == pairing.id { cancel("Pairing expired. Sharing is off.") }
         }
     }
 
@@ -117,7 +166,7 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                 self.anchor = nil
                 guard let url, ContinuousClock().now < deadline,
                       (try? pairing.verify(url)) != nil else {
-                    self.cancel("Pairing was canceled, expired, or could not be verified. Camera off.")
+                    self.cancel("Pairing was canceled, expired, or could not be verified. Sharing is off.")
                     return
                 }
                 self.confirmed = true
@@ -125,22 +174,27 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                     self.publisher = client
                     self.observeRequests(client)
                 }
-                self.status = "Owner approval verified for this iPhone. Camera off."
+                self.status = "Owner approval verified for this iPhone. Sharing is off."
             }
         }
         session.presentationContextProvider = self
         session.prefersEphemeralWebBrowserSession = false
         inBrowser = true
         browser = session
-        if !session.start() { cancel("The system browser could not open. Camera off.") }
+        if !session.start() { cancel("The system browser could not open. Sharing is off.") }
     }
     private var foreground: Bool { UIApplication.shared.applicationState == .active }
 
     func leaveForeground(background: Bool) {
+        if consent == .requesting {
+            if !consentHandoffStarted { cancel("Return to JARVIS to request permission.") }
+            return // Only an explicit, camera-free Meta handoff may continue.
+        }
+        if consent == .granted { cancel("Permission confirmation ended when JARVIS left the foreground."); return }
         if starting || running {
             cancel("Session ended when JARVIS left the foreground.")
         } else if background, attempt != nil || startup != nil {
-            cancel("Pairing ended when JARVIS left the foreground. Camera off.")
+            cancel("Pairing ended when JARVIS left the foreground. Sharing is off.")
         }
     }
 
@@ -151,8 +205,8 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
     private func expectHeartbeat(for client: CompanionPublisher, since request: ContinuousClock.Instant) {
         heartbeatTimeout?.cancel()
         heartbeatTimeout = Task {
-            do { try await ContinuousClock().sleep(until: request.advanced(by: .seconds(7))) } catch { return }
-            if publisher === client { cancel("Private relay heartbeat expired. Camera off.") }
+            do { try await ContinuousClock().sleep(until: request.advanced(by: Self.heartbeatLimit)) } catch { return }
+            if publisher === client { cancel("Private relay heartbeat expired. Sharing is off.") }
         }
     }
 
@@ -165,7 +219,7 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                             guard glasses?.companionVisionID == id, glasses?.previewing == true,
                                   glasses?.connected == true else {
                                 let detail = glasses?.connected == true ? glasses?.cameraStatus : glasses?.status
-                                cancel(detail ?? "The glasses stream ended. Camera off.")
+                                cancel("Sharing is off. " + (detail ?? "The glasses stream ended."))
                                 return
                             }
                         }
@@ -174,27 +228,46 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                         let cameraWasReady = cameraID != nil && !starting
                         try await client.poll(onHeartbeat: {
                             guard self.publisher === client, self.foreground else { return }
+                            guard ContinuousClock.now < request.advanced(by: Self.heartbeatLimit) else {
+                                self.cancel("Private relay heartbeat expired. Sharing is off.")
+                                return
+                            }
                             self.expectHeartbeat(for: client, since: request)
+                            self.relayStatus = "Relay last confirmed at " + checkedAt.formatted(date: .omitted, time: .standard) + "."
                             if cameraWasReady && !self.starting {
-                                guard self.glasses?.latestCameraFrame() != nil else {
-                                    self.cancel("Fresh frames stopped arriving from the glasses. Camera off.")
+                                guard self.cameraID.flatMap({ self.glasses?.companionFrame(for: $0) }) != nil else {
+                                    self.cancel("Fresh frames stopped arriving from the glasses. Sharing is off.")
                                     return
                                 }
-                                self.status = "Glasses frame received on iPhone. Relay last confirmed at "
-                                    + checkedAt.formatted(date: .omitted, time: .standard) + "."
+                                self.relayConfirmedAfterFrame = true
+                                self.status = "Sharing is on. Dot can request a fresh glasses frame."
                             }
+                        }, onAcceptedFrame: {
+                            guard self.publisher === client, self.foreground, !self.starting else { return }
+                            self.frameAccepted = true
                         }) { try await self.freshFrame() }
-                    } else if !starting, try await client.ping(), publisher === client, !starting, !running {
-                        status = "Dot requested a session. Tap Start to confirm."
+                    } else if !starting {
+                        let requested = try await client.ping()
+                        guard publisher === client else { return }
+                        if !starting && !running {
+                            relayStatus = "Relay last confirmed at " + Date.now.formatted(date: .omitted, time: .standard) + "."
+                            if requested { status = "Dot requested a session. Tap Start to confirm." }
+                        }
                     }
                     try await Task.sleep(for: .milliseconds(350))
                 }
             } catch CompanionPublisher.Failure.rejected(let code) {
-                if publisher === client { cancel("The private relay rejected the session check (HTTP \(code)). Camera off.") }
+                if publisher === client {
+                    relayStatus = "Relay rejected the session check (HTTP \(code))."
+                    cancel("Sharing is off.")
+                }
             } catch is URLError {
-                if publisher === client { cancel("Lost contact with the private relay. Camera off.") }
+                if publisher === client {
+                    relayStatus = "Connection to the private relay failed."
+                    cancel("Sharing is off.")
+                }
             } catch {
-                if publisher === client { cancel("The private relay session ended or its response could not be verified. Camera off.") }
+                if publisher === client { cancel("The private relay session ended or its response could not be verified. Sharing is off.") }
             }
         }
     }
@@ -205,12 +278,12 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
         starting = true
         status = "Contacting the private relay…"
         startup = Task {
-            var failure = "The private relay did not confirm the phone connection. Camera off."
+            var failure = "The private relay did not confirm the phone connection. Sharing is off."
             do {
                 _ = try await client.ping()
                 guard publisher === client, foreground else { throw CompanionPublisher.Failure.stopped }
                 status = "Requesting a private sharing session…"
-                failure = "The private relay did not grant a sharing session. Camera off."
+                failure = "The private relay did not grant a sharing session. Sharing is off."
                 let leaseRequest = ContinuousClock.now
                 let lease = try await client.start()
                 guard publisher === client, foreground else { throw CompanionPublisher.Failure.stopped }
@@ -218,14 +291,18 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                     do { try await Task.sleep(for: lease) } catch { return }
                     if publisher === client {
                         let message = starting ? "Session expired during startup. " + status : "Session expired."
-                        cancel(message + " Camera off.")
+                        cancel(message + " Sharing is off.")
                     }
                 }
                 expectHeartbeat(for: client, since: leaseRequest)
                 running = true
                 if mode == .glasses {
                     let id = UUID()
-                    guard model.reserveCompanionVision(id) else {
+                    guard model.reserveCompanionVision(id, reusing: pairedPreview) else {
+                        if pairedPreview != nil {
+                            failure = "The approved local preview ended or changed. Sharing is off."
+                            throw CompanionPublisher.Failure.stopped
+                        }
                         if !model.configured { failure = model.status }
                         else if !model.registered { failure = "Register JARVIS with Meta AI in the Glasses tab." }
                         else { failure = "The glasses are busy. Stop any other glasses session before pairing." }
@@ -242,23 +319,25 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                         failure = model.status
                         throw CompanionPublisher.Failure.stopped
                     }
-                    status = "Checking glasses camera permission…"
-                    await model.startPreview(forCompanion: id)
+                    if pairedPreview == nil {
+                        status = "Checking glasses camera permission…"
+                        await model.startPreview(forCompanion: id)
+                    }
                     guard publisher === client, foreground else { throw CompanionPublisher.Failure.stopped }
                     status = "Waiting for the first glasses frame…"
                     while model.companionVisionID == id, model.connected, model.previewing,
-                          model.latestCameraFrame() == nil {
+                          model.companionFrame(for: id) == nil {
                         try await Task.sleep(for: .milliseconds(100))
                     }
                     guard publisher === client, foreground else { throw CompanionPublisher.Failure.stopped }
                     guard model.companionVisionID == id, model.connected, model.previewing,
-                          model.latestCameraFrame() != nil else {
+                          model.companionFrame(for: id) != nil else {
                         failure = model.cameraStatus ?? model.status
                         throw CompanionPublisher.Failure.stopped
                     }
                 }
                 starting = false
-                status = mode == .synthetic ? "Synthetic target active. Camera off." : "Glasses frame received on iPhone. Checking the private relay…"
+                status = mode == .synthetic ? "Synthetic target active. Glasses camera off." : "Glasses frame received on iPhone. Checking the private relay…"
             } catch {
                 guard publisher === client else { return }
                 if !foreground {
@@ -268,7 +347,7 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
                     case CompanionPublisher.Failure.rejected(let code):
                         cancel(failure + " HTTP " + String(code) + ".")
                     case CompanionPublisher.Failure.expiredLease:
-                        cancel("The private sharing window expired. Camera off.")
+                        cancel("The private sharing window expired. Sharing is off.")
                     case is URLError:
                         cancel(failure + " Network request failed.")
                     default:
@@ -290,7 +369,7 @@ final class CompanionAuthorization: NSObject, ASWebAuthenticationPresentationCon
             return .init(jpeg: try Data(contentsOf: file), capturedAt: .now)
         }
         #endif
-        guard mode == .glasses, let id = cameraID else { return nil }
+        guard mode == .glasses, relayConfirmedAfterFrame, let id = cameraID else { return nil }
         let requested = ContinuousClock.now
         while requested.duration(to: .now) < .seconds(1) {
             try Task.checkCancellation()

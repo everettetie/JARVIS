@@ -120,7 +120,8 @@ final class CompanionPublisher {
         _ = try? await post("stop")
     }
 
-    func poll(onHeartbeat: () -> Void = {}, frame: () async throws -> Frame?) async throws {
+    func poll(onHeartbeat: () -> Void = {}, onAcceptedFrame: () -> Void = {},
+              frame: () async throws -> Frame?) async throws {
         guard let deadline, !ended, ContinuousClock().now < deadline else { throw Failure.stopped }
         try Task.checkCancellation()
         let pending = try await post("pending")
@@ -171,7 +172,11 @@ final class CompanionPublisher {
             // a fresh sample is available or the original ticket expires.
             guard Date.now.timeIntervalSince1970 * 1000 < Double(until),
                   seen.insert(id).inserted else { continue }
-            _ = try await post("reply", reply)
+            let response = try await post("reply", reply)
+            try Task.checkCancellation()
+            guard !ended, ContinuousClock.now < deadline else { throw Failure.stopped }
+            guard let accepted = response["accepted"] as? Bool else { throw Failure.protocolError }
+            if accepted { onAcceptedFrame() }
         }
     }
 }

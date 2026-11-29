@@ -38,6 +38,7 @@ final class GlassesModel {
     private var camera: Camera?
     private var cameraTokens: [any AnyListenerToken] = []
     private var previewTimeout: Task<Void, Never>?
+    private var shareBegan: ContinuousClock.Instant?
     private var previewID: UUID?
     private var lastFrameTime: ContinuousClock.Instant?
     private var lastFrameCapturedAt: Date?
@@ -281,27 +282,65 @@ final class GlassesModel {
         cameraStatus = "Glasses camera permission: " + error.localizedDescription
     }
 
-    func companionPairingProblem() async -> String? {
+    // A preview ID belongs to one stream that already passed the SDK camera check.
+    var availablePreviewID: UUID? {
+        guard configured, Wearables.shared.registrationState == .registered,
+              connected, previewing, cameraPermission == "Granted", !busy, !capturingSnapshot,
+              companionVisionID == nil, latestCameraFrame() != nil else { return nil }
+        return previewID
+    }
+
+    func companionPairingProblem() -> String? {
         guard configured else { return status }
         registrationState = Wearables.shared.registrationState
         guard registered else { return "Register JARVIS with Meta AI in the Glasses tab before pairing." }
-        guard session == nil, !connecting, !busy, !capturingSnapshot, !previewing,
-              companionVisionID == nil else { return "Stop the other glasses session before pairing." }
+        guard !connecting, !busy, !capturingSnapshot, companionVisionID == nil else {
+            return "Finish the current glasses operation before pairing."
+        }
+        guard session == nil, !previewing else {
+            return "In Glasses, use Share with Dot below a live preview, or disconnect before pairing from JARVIS."
+        }
+        return nil
+    }
+
+    // Called only from the explicit permission button. Do not serialize behind a silent query.
+    func requestCompanionPermission() async -> String? {
+        guard UIApplication.shared.applicationState == .active else { return "Return to JARVIS to request permission." }
+        if let problem = companionPairingProblem() { return problem }
+        busy = true
+        defer { busy = false }
         do {
-            if try await requestCameraAccess(allowPrompt: false) { return nil }
-            return cameraStatus ?? "Camera permission could not be confirmed."
+            try Task.checkCancellation()
+            let answer = try await Wearables.shared.requestPermission(.camera)
+            guard !Task.isCancelled, Wearables.shared.registrationState == .registered else {
+                return "Permission unconfirmed. Check the JARVIS registration in Meta AI."
+            }
+            return answer == .granted ? nil : "Meta AI did not grant camera access. Sharing is off."
+        } catch let error as PermissionError {
+            switch error {
+            case .requestInProgress: return "A Meta permission request is already open. Finish or close it in Meta AI."
+            case .noDevice, .noDeviceWithConnection, .connectionError:
+                return "Meta could not reach the glasses. Check their connection in Meta AI before requesting permission."
+            case .requestTimeout: return "Meta AI timed out. Camera permission is unconfirmed."
+            default: return "Camera permission unconfirmed. " + error.localizedDescription
+            }
         } catch {
-            return "Glasses camera permission: " + error.localizedDescription
+            return "Camera permission unconfirmed."
         }
     }
 
-    func reserveCompanionVision(_ id: UUID) -> Bool {
-        guard configured, session == nil, !connecting, !busy, !capturingSnapshot,
-              !previewing, companionVisionID == nil else { return false }
-        registrationState = Wearables.shared.registrationState
-        guard registered else { return false }
-        connect()
-        guard connecting else { return false }
+    func reserveCompanionVision(_ id: UUID, reusing preview: UUID? = nil) -> Bool {
+        if let preview {
+            guard availablePreviewID == preview else { return false }
+        } else {
+            guard companionPairingProblem() == nil else { return false }
+            connect()
+            guard connecting else { return false }
+        }
+        shareBegan = .now
+        frame = nil
+        lastFrameTime = nil
+        lastFrameCapturedAt = nil
         companionVisionID = id
         return true
     }
@@ -346,13 +385,7 @@ final class GlassesModel {
                 let receivedAt = Date.now
                 guard let self, let image = value.makeUIImage() else { return }
                 Task { @MainActor in
-                    guard self.previewID == id, self.connected,
-                          self.lastFrameTime.map({ received > $0 }) ?? true else { return }
-                    if self.frame == nil { self.cameraStatus = "Glasses camera live." }
-                    self.frame = image
-                    self.lastFrameTime = received
-                    self.lastFrameCapturedAt = receivedAt
-                    self.previewTimeout?.cancel()
+                    self.acceptFrame(image, from: id, received: received, at: receivedAt)
                 }
             },
             stream.statePublisher.listen { [weak self] state in
@@ -383,6 +416,17 @@ final class GlassesModel {
             self.endPreview(message: "No camera frames after 30 seconds. Check Local Network access and accept the glasses Wi-Fi join prompt.")
         }
         stream.start()
+    }
+
+    private func acceptFrame(_ image: UIImage, from id: UUID, received: ContinuousClock.Instant, at date: Date) {
+        guard previewID == id, connected,
+              shareBegan.map({ received > $0 }) ?? true,
+              lastFrameTime.map({ received > $0 }) ?? true else { return }
+        if frame == nil { cameraStatus = "Glasses camera live." }
+        frame = image
+        lastFrameTime = received
+        lastFrameCapturedAt = date
+        previewTimeout?.cancel()
     }
 
     private func handleStreamState(_ state: StreamState) {
@@ -417,7 +461,7 @@ final class GlassesModel {
 
     func companionFrame(for id: UUID) -> (image: UIImage, received: ContinuousClock.Instant, at: Date)? {
         guard id == companionVisionID, let image = latestCameraFrame(),
-              let received = lastFrameTime, let at = lastFrameCapturedAt else { return nil }
+              let received = lastFrameTime, let shareBegan, received > shareBegan, let at = lastFrameCapturedAt else { return nil }
         return (image, received, at)
     }
 
@@ -571,6 +615,7 @@ final class GlassesModel {
 
     func stop(message: String = "Disconnected") {
         companionVisionID = nil
+        shareBegan = nil
         connectionTimeout?.cancel()
         connectionTimeout = nil
         connectionTask?.cancel()
@@ -589,6 +634,7 @@ struct GlassesView: View {
     let model: GlassesModel
     var onAttachToConversation: ((UIImage) -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
+    @State private var showDotSharing = false
     @State private var attachmentError: String?
     @State private var snapshotError: String?
     @State private var sharedSnapshot: JarvisSnapshot?
@@ -616,6 +662,13 @@ struct GlassesView: View {
                         RoundedRectangle(cornerRadius: 18).fill(.black)
                             .frame(height: 180)
                             .overlay { Label("No live camera feed", systemImage: "camera").foregroundStyle(.white) }
+                    }
+                    if CompanionSiteConfiguration.bundled?.media == .glasses {
+                        DisclosureGroup("Share with Dot", isExpanded: $showDotSharing) {
+                            if showDotSharing {
+                                JarvisDotCompanionView(glasses: model, inlinePreview: true)
+                            }
+                        }
                     }
                     Button("1. Register with Meta AI") { Task { await model.register() } }
                         .disabled(!model.configured || model.registered || model.capturingSnapshot)
@@ -671,7 +724,7 @@ struct GlassesView: View {
                         .disabled(!model.connecting && model.sessionState == nil)
                     Button("Reset Meta registration", role: .destructive) { Task { await model.unregister() } }
                         .disabled(!model.configured || model.capturingSnapshot)
-                    Text("The live preview stops when you leave this screen or lock your iPhone. Only photos you capture are saved on this iPhone; nothing is uploaded until you share it.")
+                    Text("The live preview stops when you leave this screen or lock your iPhone. Dot sharing requires owner pairing and a separate Start.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderedProminent)
@@ -689,6 +742,7 @@ struct GlassesView: View {
             snapshotTask?.cancel()
             snapshotTask = nil
             attachmentError = nil
+            showDotSharing = false
             model.stopForViewDeparture()
         }
         .onChange(of: scenePhase) { _, phase in

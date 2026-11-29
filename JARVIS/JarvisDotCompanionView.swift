@@ -7,6 +7,7 @@ import WebKit
 
 struct JarvisDotCompanionView: View {
     let glasses: GlassesModel
+    var inlinePreview = false
     @State private var companion = DotCameraBridge()
     @State private var viewerAddress = ""
     @Environment(\.scenePhase) private var phase
@@ -17,7 +18,7 @@ struct JarvisDotCompanionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if site != nil {
+            if site != nil && !inlinePreview {
                 Picker("Companion", selection: $useExistingCompanion) {
                     Text("Private pairing").tag(false)
                     Text("Original companion").tag(true)
@@ -29,7 +30,19 @@ struct JarvisDotCompanionView: View {
                 }
             }
             if let site, !useExistingCompanion {
+                if site.media == .glasses {
+                    if glasses.previewing {
+                        Text(glasses.latestCameraFrame() == nil ? "Local preview waiting for frames." : "Local preview receiving frames.")
+                    } else {
+                        Text("Local preview stopped.")
+                    }
+                }
                 Text(authorization.status).font(.headline)
+                if site.media == .glasses { Text(authorization.relayStatus).font(.footnote) }
+                if site.media == .glasses && authorization.running {
+                    Text(authorization.frameAccepted ? "Relay accepted a fresh frame for a reader." : "No frame acknowledged by the relay yet.")
+                        .font(.footnote)
+                }
                 if let code = authorization.matchCode {
                     Text(code).font(.title.monospacedDigit())
                     if !authorization.inBrowser && !authorization.confirmed {
@@ -44,10 +57,11 @@ struct JarvisDotCompanionView: View {
                             Button("Stop sharing", role: .destructive) { authorization.cancel() }
                         } else {
                             if site.media == .glasses {
-                                Text("iOS may ask for Local Network access when Start connects to your glasses.")
+                                Text(authorization.pairedPreview != nil ? "Start shares only new frames. Stop sharing also stops the camera." : "iOS may ask for Local Network access when Start connects to your glasses.")
                                     .font(.footnote)
                             }
-                            Button(site.media == .synthetic ? "Start synthetic target" : "Start glasses for up to 60 seconds") {
+                            let startTitle = authorization.pairedPreview == nil ? "Start glasses for up to 60 seconds" : "Start sharing this preview for up to 60 seconds"
+                            Button(site.media == .synthetic ? "Start synthetic target" : startTitle) {
                                 authorization.start(glasses)
                             }
                             .disabled(phase != .active)
@@ -57,19 +71,24 @@ struct JarvisDotCompanionView: View {
                         Button("End pairing") { authorization.cancel() }
                     }
                 } else {
-                    if site.media == .glasses, ["Not granted", "Denied"].contains(glasses.cameraPermission) {
-                        Button("Request camera access in Meta AI") {
-                            Task {
-                                await glasses.authorizeCamera()
-                                if authorization.matchCode == nil, let message = glasses.cameraStatus {
-                                    authorization.cancel(message)
-                                }
+                    let preview = inlinePreview ? glasses.availablePreviewID : nil
+                    if inlinePreview && glasses.previewing && preview == nil {
+                        Text("Waiting for the local preview to be available for pairing.")
+                    } else if site.media == .glasses && preview == nil && authorization.consent != .granted {
+                        if authorization.consent == .requesting {
+                            Button("Cancel permission request") { authorization.cancel("Permission unconfirmed. Sharing is off.") }
+                        } else {
+                            Button("Request camera access in Meta AI") {
+                                authorization.requestPermission(site: site, glasses: glasses)
                             }
+                            .disabled(phase != .active || glasses.busy)
                         }
-                        .disabled(phase != .active || glasses.busy)
+                    } else {
+                        Button(preview == nil ? "Pair this iPhone" : "Pair this preview with Dot") {
+                            authorization.prepare(site: site, glasses: glasses, preview: preview)
+                        }
+                        .disabled(phase != .active || glasses.busy || authorization.consent == .requesting)
                     }
-                    Button("Pair this iPhone") { authorization.prepare(site: site, glasses: glasses) }
-                        .disabled(phase != .active || glasses.busy)
                     Link("Open private viewer", destination: site.viewer)
                 }
             } else {
@@ -77,9 +96,9 @@ struct JarvisDotCompanionView: View {
             }
         }
         .padding(.horizontal)
-        .navigationTitle("Dot camera companion")
+        .navigationTitle(inlinePreview ? "JARVIS Vision" : "Dot camera companion")
         .onDisappear {
-            authorization.leaveForeground(background: true)
+            authorization.cancel()
             companion.disconnect()
         }
         .onChange(of: phase) { _, newPhase in
